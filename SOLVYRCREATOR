@@ -1,0 +1,478 @@
+import React, { useMemo, useState } from "react";
+
+/**
+ * SolVyr Creator Chat – single‑file React component
+ * -------------------------------------------------
+ * What this does
+ * 1) Presents the full Solo Creator questionnaire in a chat‑style flow
+ * 2) Lets creators choose note families and blacklist a note
+ * 3) Auto‑selects a SolVyr 2‑2‑2 (2 top, 2 heart, 2 base) from YOUR inventory
+ * 4) Calculates drops for a 5 mL study sample by chosen concentration
+ * 5) Generates a full narrative + application + storage + wear/avoid guidance
+ * 6) (Optional) One‑click “Polish with AI” call – send JSON to your serverless function
+ * 7) Export JSON or download .txt for your records
+ *
+ * How to use
+ * - Drop this file into a React app (Next.js/CRA/Vite)
+ * - Ensure Tailwind is available (or replace classes with your CSS)
+ * - For Netlify/Render/Vercel, add the serverless function shown at the bottom
+ * - Replace the placeholder endpoint URL in POLISH_API with your deployed function
+ */
+
+// ====== CONFIG ======
+// Replace with your API route when you enable AI polish (optional)
+const POLISH_API = "/.netlify/functions/solvyr-polish"; // default Netlify functions path
+
+// Master inventory (deduped/normalized)
+const RAW_NOTES = `AMBER; APPLE & RASPBERRY; APPLE SPICE ESSENCE (ANTIK TYPE); ARGAN ESSENCE OF MOROCCO; BAMBOO PARIS GREEN FRESH ESSENCE; BEE HONEY ESSENCE; BERGAMOT; BLACK PEPPER; BLACK PITANGA ESSENCE; BRAZIL SEEDS ESSENCE (ANTIK TYPE); CHERRY BLOSSOM & HIBISCUS; CHOCOLATE; CIDER WOOD; CINNAMON; CITRONELLA ESSENCE; CLOVE ESSENCE; CUCUMBER & GREEN TEA ESSENCE; ENGLISH TEA; ESSENCE OF MYRRH OF THE EAST; EUCALYPTUS EXPLENDOR ESSENCE; FRESH MINT ESSENCE; GINGER; GRAPEFRUIT; GREEN FRESH ESSENCE; LAVENDER; LEMON; MACADAMION CARMEL; MUSK; ORANGE FRUIT ESSENCE; PATCHOULI; PEAR APPLE ESSENCE; RASPBERRY MUFFIN ESSENCE; ROSE; MANGO ESSENCE W/ TANGERINE; ROSEMARY; SANDALWOOD; STRAWBERRY ESSENCE W/ CHAMPAGNE; TOBACCO; VETIVER ESSENCE; WOOD; FRANKINCENSE; YLANG YLANG; WHITE ROSE; PINK PEPPER; TREE STONECROP; JASMIN`;
+
+// Questionnaire definition
+const QUESTIONS = [
+  { id: 1, label: "What essence are you bringing into existence?", type: "text" },
+  { id: 2, label: "What name would you give your fragrance?", type: "text" },
+  { id: 3, label: "What three words capture its soul?", type: "tags" },
+  { id: 4, label: "Who or what inspires the energy you want to channel?", type: "text" },
+  { id: 5, label: "If your fragrance was a color, what would it be?", type: "text" },
+  { id: 6, label: "What emotion should your fragrance carry into the world?", type: "text" },
+  { id: 7, label: "Should it be a whisper (soft) or a statement (bold)?", type: "select", options: ["Whisper", "Statement"] },
+  { id: 8, label: "Does it belong to the day, the night, or both?", type: "select", options: ["Day", "Night", "Both"] },
+  { id: 9, label: "If your fragrance was music, what genre would it be?", type: "text" },
+  { id: 10, label: "If your fragrance was a natural phenomenon, which would it be?", type: "select", options: ["Storm", "Sunrise", "Blossom", "Eclipse"] },
+  { id: 11, label: "Which element best represents your essence?", type: "select", options: ["Fire", "Water", "Earth", "Air"] },
+  { id: 12, label: "Describe its energy in one sentence.", type: "text" },
+  { id: 13, label: "If it moved through the world, would it walk, float, dance, or strike?", type: "select", options: ["Walk", "Float", "Dance", "Strike"] },
+  { id: 14, label: "Which note families do you connect with most? (choose 2–3)", type: "multiselect", options: [
+    "Fresh & Green (citrus, mint, cucumber)",
+    "Floral & Soft (rose, jasmine, hibiscus)",
+    "Warm & Comforting (vanilla, honey, amber)",
+    "Bold & Smoky (pepper, tobacco, woods)",
+    "Woods & Earth (sandalwood, vetiver, patchouli)"
+  ]},
+  { id: 15, label: "Which note should NOT be in your fragrance? (optional)", type: "note" },
+  { id: 16, label: "Do you want a soft entrance (gentle opening) or a bold first impression?", type: "select", options: ["Soft entrance", "Bold first impression"] },
+  { id: 17, label: "Should your scent evolve slowly or stay steady throughout?", type: "select", options: ["Evolve slowly", "Stay steady"] },
+  { id: 18, label: "Where will you wear this most?", type: "tags", placeholder: "work, date, travel, daily use, special occasions" },
+  { id: 19, label: "What memory or dream should this scent awaken in you?", type: "text" },
+  { id: 20, label: "Should this scent feel youthful, mature, or timeless?", type: "select", options: ["Youthful", "Mature", "Timeless"] },
+  { id: 21, label: "If someone close described it in one word, what should it be?", type: "text" },
+  { id: 22, label: "What do you want people to feel when they smell your scent?", type: "text" },
+  { id: 23, label: "Do you want it to linger after you leave or vanish softly?", type: "select", options: ["Linger", "Vanish softly"] },
+  { id: 24, label: "What legacy should this fragrance carry for you?", type: "text" },
+  { id: 25, label: "What name or story should remain after it fades?", type: "text" },
+];
+
+// Utility: normalize & split notes
+function parseNotes(raw) {
+  return raw
+    .split(/;|,|\\n/g)
+    .map((n) => n.trim())
+    .filter(Boolean)
+    .map((n) => n.replace(/\\s+/g, " "));
+}
+
+// Categorize each note into family + typical layer guess
+function categorizeNote(note) {
+  const n = note.toLowerCase();
+  const has = (...keys) => keys.some((k) => n.includes(k));
+
+  // Layer guess
+  let layer = "base";
+  if (has("bergamot","lemon","orange","grapefruit","mint","green","cucumber","tea","bamboo","citronella")) layer = "top";
+  if (has("rose","white rose","jasm","ylang","hibiscus","lavender","blossom","cherry")) layer = "heart";
+  if (has("amber","musk","sandalwood","vetiver","patchouli","wood","tobacco","myrrh","frankincense","carmel","caramel","chocolate")) layer = "base";
+
+  // Family guess
+  let family = "Woods & Earth";
+  if (has("bergamot","lemon","orange","grapefruit","mint","green","cucumber","tea","eucalyptus","bamboo","pear","apple","strawberry","mango","raspberry")) family = "Fresh & Green";
+  if (has("rose","white rose","jasm","ylang","hibiscus","lavender","blossom","cherry")) family = "Floral & Soft";
+  if (has("amber","honey","carmel","caramel","vanilla","chocolate","argan")) family = "Warm & Comforting";
+  if (has("pepper","tobacco","patchouli","vetiver","wood","myrrh","frankincense","musk")) family = "Bold & Smoky";
+  if (has("sandalwood","vetiver","patchouli","wood","rosemary","stonecrop")) family = "Woods & Earth";
+
+  return { note, family, layer };
+}
+
+// Choose N pseudo-random items (stable by seed)
+function pick(pool, n, seed = 1) {
+  const arr = [...pool];
+  for (let i = 0; i < arr.length; i++) {
+    const j = (i * (seed + 3) + 7) % arr.length;
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr.slice(0, Math.max(0, Math.min(n, arr.length)));
+}
+
+// Compute 2-2-2
+function compute222(notes, answers) {
+  const avoid = (answers[15] || "").toLowerCase();
+  const preferredFamilies = (answers[14] || []).map((s) => s.split(" (")[0]);
+  const element = answers[11];
+  const entrance = answers[16];
+
+  const topPool = notes.filter((n) => n.layer === "top" && (!avoid || !n.note.toLowerCase().includes(avoid)));
+  const heartPool = notes.filter((n) => n.layer === "heart" && (!avoid || !n.note.toLowerCase().includes(avoid)));
+  const basePool = notes.filter((n) => n.layer === "base" && (!avoid || !n.note.toLowerCase().includes(avoid)));
+
+  const bias = (pool) => pool.filter((n) => {
+    if (!preferredFamilies?.length) return true;
+    return preferredFamilies.includes(n.family);
+  });
+
+  let top = bias(topPool);
+  let heart = bias(heartPool);
+  let base = bias(basePool);
+
+  if (element === "Fire") {
+    base = base.concat(notes.filter((n) => /pepper|tobacco|patchouli|vetiver|wood|musk/i.test(n.note)));
+  } else if (element === "Water") {
+    top = top.concat(notes.filter((n) => /bergamot|mint|cucumber|tea|grapefruit|lavender|eucalyptus/i.test(n.note)));
+  } else if (element === "Earth") {
+    base = base.concat(notes.filter((n) => /sandalwood|vetiver|patchouli|rosemary|wood|stonecrop/i.test(n.note)));
+  } else if (element === "Air") {
+    top = top.concat(notes.filter((n) => /citrus|bergamot|lemon|orange|pear|apple|bamboo|green|mint/i.test(n.note)));
+  }
+
+  const seed = entrance === "Bold first impression" ? 9 : 2;
+
+  const selected = {
+    top: pick(top, 2, seed).map((n) => n.note),
+    heart: pick(heart, 2, seed + 1).map((n) => n.note),
+    base: pick(base, 2, seed + 2).map((n) => n.note),
+  };
+  return selected;
+}
+
+// Drops for 5 mL study vial
+function computeDrops(concentrationPct = 30, totalMl = 5, dropsPerMl = 20, split = { top: 0.32, heart: 0.38, base: 0.30 }, selected) {
+  const totalDrops = Math.round((concentrationPct / 100) * totalMl * dropsPerMl);
+  const perLayer = {
+    top: Math.max(2, Math.round(totalDrops * split.top)),
+    heart: Math.max(2, Math.round(totalDrops * split.heart)),
+    base: Math.max(2, Math.round(totalDrops * split.base)),
+  };
+  const diff = totalDrops - (perLayer.top + perLayer.heart + perLayer.base);
+  if (diff !== 0) perLayer.base += diff;
+
+  const perNote = (layer) => {
+    const notes = selected[layer];
+    const each = Math.max(1, Math.floor(perLayer[layer] / Math.max(1, notes.length)));
+    let remaining = perLayer[layer] - each * notes.length;
+    return notes.map((n, i) => ({ note: n, drops: each + (i < remaining ? 1 : 0) }));
+  };
+
+  return {
+    totalDrops,
+    layers: {
+      top: perNote("top"),
+      heart: perNote("heart"),
+      base: perNote("base"),
+    },
+  };
+}
+
+// Narrative
+function buildNarrative(answers, selected, drops, carrier, evolve) {
+  const name = answers[2] || "Untitled";
+  const threeWords = (answers[3] || []).join(", ");
+  const tone = answers[7] === "Statement" ? "a bold statement" : "a quiet confidence";
+  const time = answers[8] || "Both";
+  const element = answers[11];
+  const movement = answers[13] || "Walk";
+  const emotion = answers[6] || "Presence";
+  const color = answers[5] || "a private hue";
+  const legacy = answers[24] || "a personal mark";
+  const topList = drops.layers.top.map((d) => `${d.drops} drops ${d.note}`).join(", ");
+  const heartList = drops.layers.heart.map((d) => `${d.drops} drops ${d.note}`).join(", ");
+  const baseList = drops.layers.base.map((d) => `${d.drops} drops ${d.note}`).join(", ");
+  const wearBest = time === "Day" ? "daytime, work, and casual social settings" : time === "Night" ? "evenings, date nights, and events" : "versatile day‑to‑night moments";
+  const wearAvoid = element === "Fire" ? "crowded enclosed spaces or heat‑intense venues where projection can be overpowering" : element === "Water" ? "overly windy outdoor conditions where diffusion can feel too faint" : element === "Earth" ? "ultra‑sterile offices that ban scent entirely" : "tight, unscented zones (hospitals, interviews if unsure)";
+  const evolveLine = evolve === "Evolve slowly" ? "designed to unfold in waves across hours" : "built for a focused, steady signature";
+
+  return `
+— SolVyr Story Outline —
+Title: ${name}
+Essence: ${answers[1] || "A new essence"}
+Soul Words: ${threeWords}
+Color: ${color}
+Element: ${element}
+Movement: ${movement}
+Primary Emotion: ${emotion}
+Tone: ${tone}
+Time: ${time}
+Legacy: ${legacy}
+
+Aroma Architecture (SolVyr 2‑2‑2)
+Top: ${topList}
+Heart: ${heartList}
+Base: ${baseList}
+Carrier: ${carrier || "Neutral carrier oil"}
+Total fragrance drops: ${drops.totalDrops} (in a 5 mL study vial)
+
+Narrative
+${name} moves like ${movement.toLowerCase()}, carrying ${tone} colored by ${color}. Rooted in ${element}, it channels ${emotion} and ${evolveLine}. In the first breath, a top accord ${time === "Night" ? "cuts through the dark" : time === "Day" ? "brightens the air" : "bridges light and shadow"}. The heart lingers close to skin, while the base grounds the journey and leaves ${answers[23] === "Linger" ? "a resonant trail" : "a private echo"}.
+
+When to wear
+Best for ${wearBest}; avoid ${wearAvoid}.
+
+Application (no rub)
+• Pulse points only (wrists, sides of neck, chest).
+• 1–3 passes max for social/day; 3–5 passes for evening/outdoor.
+• Do not rub: friction heats and flashes off top notes; let it settle to preserve structure.
+• Optional: 1 pass on shirt lining/scarf for projection; avoid silks/light fabrics.
+
+Storage & Care
+• Store tightly sealed, upright, cool/dark (55–70°F), away from heat/sunlight.
+• Let the 5 mL study vial rest 48–72 hours; evaluate across 3–7 days.
+• Shake gently before use; record impressions at 10, 60, 180 minutes.
+
+Refinement Notes
+• If ${name} feels too soft, add 1–2 base drops (sandalwood/vetiver/patchouli).
+• If too sharp on opening, swap one top citrus for a tea/lavender leaf.
+• If projection is heavy, reduce base by 1–2 drops and increase heart florals.
+`;
+}
+
+// Pretty drops table
+function DropsTable({ drops }) {
+  return (
+    <div className="grid md:grid-cols-3 gap-4 mt-4">
+      {(["top", "heart", "base"]).map((layer) => (
+        <div key={layer} className="rounded-2xl p-4 shadow bg-white">
+          <div className="text-sm uppercase tracking-wide opacity-70">{layer}</div>
+          {drops.layers[layer].map(({ note, drops: d }) => (
+            <div key={note} className="flex justify-between border-b py-1 text-sm">
+              <span>{note}</span>
+              <span className="font-semibold">{d} drops</span>
+            </div>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// Tag input
+function TagInput({ value = [], onChange, placeholder }) {
+  const [input, setInput] = useState("");
+  const add = () => {
+    const v = input.trim();
+    if (!v) return;
+    onChange([...(value || []), v]);
+    setInput("");
+  };
+  return (
+    <div>
+      <div className="flex gap-2 flex-wrap mb-2">
+        {(value || []).map((t) => (
+          <span key={t} className="px-2 py-1 rounded-full bg-gray-100 text-sm">{t}</span>
+        ))}
+      </div>
+      <div className="flex gap-2">
+        <input className="border rounded-xl px-3 py-2 w-full" value={input} placeholder={placeholder || "Type and press +"} onChange={(e) => setInput(e.target.value)} />
+        <button type="button" onClick={add} className="px-3 py-2 rounded-xl bg-black text-white">+</button>
+      </div>
+    </div>
+  );
+}
+
+// Multi-select
+function MultiSelect({ options, value = [], onChange }) {
+  const toggle = (opt) => {
+    const set = new Set(value || []);
+    if (set.has(opt)) set.delete(opt); else set.add(opt);
+    onChange(Array.from(set));
+  };
+  return (
+    <div className="grid md:grid-cols-2 gap-2">
+      {options.map((opt) => (
+        <button type="button" key={opt} onClick={() => toggle(opt)} className={`text-left px-3 py-2 rounded-xl border ${value?.includes(opt) ? "bg-black text-white" : "bg-white"}`}>
+          {opt}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+export default function SolVyrCreatorChat() {
+  const [answers, setAnswers] = useState({});
+  const [step, setStep] = useState(0);
+  const [concentration, setConcentration] = useState(30);
+  const [carrier, setCarrier] = useState("Neutral carrier oil");
+  const [useAI, setUseAI] = useState(false);
+  const [aiText, setAiText] = useState("");
+
+  const notes = React.useMemo(() => parseNotes(RAW_NOTES).map(categorizeNote), []);
+
+  const selected = React.useMemo(() => compute222(notes, answers), [notes, answers]);
+  const drops = React.useMemo(() => computeDrops(concentration, 5, 20, { top: 0.32, heart: 0.38, base: 0.30 }, selected), [concentration, selected]);
+  const narrative = React.useMemo(() => buildNarrative(answers, selected, drops, carrier, answers[17]), [answers, selected, drops, carrier]);
+
+  const onChange = (id, value) => setAnswers({ ...answers, [id]: value });
+
+  const exportJSON = () => {
+    const payload = {
+      timestamp: new Date().toISOString(),
+      answers,
+      selected,
+      drops,
+      carrier,
+      concentration,
+      narrative,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `${(answers[2]||'solvyr-creation').toLowerCase().replace(/\\s+/g,'-')}.json`;
+    a.click(); URL.revokeObjectURL(url);
+  };
+
+  const downloadTxt = () => {
+    const blob = new Blob([narrative], { type: "text/plain" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `${(answers[2]||'solvyr-creation')}-story.txt`;
+    a.click(); URL.revokeObjectURL(url);
+  };
+
+  const polishWithAI = async () => {
+    setUseAI(true); setAiText("Polishing with AI…");
+    try {
+      const res = await fetch(POLISH_API, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ answers, selected, drops, carrier, concentration, baseNarrative: narrative })
+      });
+      const data = await res.json();
+      setAiText(data.narrative || narrative);
+    } catch (e) {
+      setAiText("(AI polish unavailable — showing offline draft)\\n\\n" + narrative);
+    }
+  };
+
+  return (
+    <div className="max-w-4xl mx-auto p-6">
+      <div className="mb-6">
+        <h1 className="text-2xl font-bold">SolVyr Solo Creator – Interactive Builder</h1>
+        <p className="opacity-70 mt-1">Answer the prompts. We’ll auto‑build your 2‑2‑2 formula, drops for a 5 mL study vial, and a story outline. Optionally send to AI for a final polish.</p>
+      </div>
+
+      <div className="space-y-6">
+        {QUESTIONS.slice(0, step + 1).map((q) => (
+          <div key={q.id} className="rounded-2xl bg-white shadow p-4">
+            <div className="text-sm uppercase tracking-wide opacity-70">Section</div>
+            <div className="font-semibold mb-2">{q.label}</div>
+            {q.type === "text" && (
+              <input className="border rounded-xl px-3 py-2 w-full" value={answers[q.id] || ""} onChange={(e) => onChange(q.id, e.target.value)} />
+            )}
+            {q.type === "tags" && (
+              <TagInput value={answers[q.id] || []} onChange={(v) => onChange(q.id, v)} placeholder={q.placeholder} />
+            )}
+            {q.type === "select" && (
+              <select className="border rounded-xl px-3 py-2 w-full" value={answers[q.id] || ""} onChange={(e) => onChange(q.id, e.target.value)}>
+                <option value="">Select…</option>
+                {q.options.map((o) => <option key={o} value={o}>{o}</option>)}
+              </select>
+            )}
+            {q.type === "multiselect" && (
+              <MultiSelect options={q.options} value={answers[q.id] || []} onChange={(v) => onChange(q.id, v)} />
+            )}
+            {q.type === "note" && (
+              <input className="border rounded-xl px-3 py-2 w-full" placeholder="Type a note to exclude (e.g., Rose)" value={answers[q.id] || ""} onChange={(e) => onChange(q.id, e.target.value)} />
+            )}
+          </div>
+        ))}
+
+        {step < QUESTIONS.length - 1 ? (
+          <div className="flex justify-end">
+            <button className="px-4 py-2 rounded-xl bg-black text-white" onClick={() => setStep(step + 1)}>Next</button>
+          </div>
+        ) : (
+          <div className="rounded-2xl bg-gray-50 p-4 border">
+            <div className="grid md:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-sm mb-1">Carrier</label>
+                <input className="border rounded-xl px-3 py-2 w-full" value={carrier} onChange={(e) => setCarrier(e.target.value)} />
+              </div>
+              <div>
+                <label className="block text-sm mb-1">Concentration (% in 5 mL)</label>
+                <input type="range" min={20} max={45} step={1} value={concentration} onChange={(e) => setConcentration(Number(e.target.value))} className="w-full" />
+                <div className="text-sm mt-1">{concentration}%</div>
+              </div>
+              <div className="text-sm opacity-70 flex items-end">Total fragrance drops: {drops.totalDrops}</div>
+            </div>
+
+            <h3 className="mt-4 font-semibold">SolVyr 2‑2‑2 Selection</h3>
+            <DropsTable drops={drops} />
+
+            <h3 className="mt-6 font-semibold">Story Outline (Offline draft)</h3>
+            <pre className="whitespace-pre-wrap bg-white rounded-2xl p-4 shadow text-sm">{narrative}</pre>
+
+            <div className="flex flex-wrap gap-2 mt-4">
+              <button onClick={downloadTxt} className="px-4 py-2 rounded-xl bg-white border">Download .txt</button>
+              <button onClick={exportJSON} className="px-4 py-2 rounded-xl bg-white border">Export JSON</button>
+              <button onClick={polishWithAI} className="px-4 py-2 rounded-xl bg-black text-white">Polish with AI (optional)</button>
+            </div>
+            {useAI && (
+              <div className="mt-4">
+                <h4 className="font-semibold">AI‑Polished Narrative</h4>
+                <pre className="whitespace-pre-wrap bg-white rounded-2xl p-4 shadow text-sm">{aiText}</pre>
+              </div>
+            )}
+
+            <div className="mt-6 text-xs opacity-60">
+              Inventory loaded: {parseNotes(RAW_NOTES).length} notes • Families auto‑classified: Fresh & Green, Floral & Soft, Warm & Comforting, Bold & Smoky, Woods & Earth.
+            </div>
+          </div>
+        )}
+      </div>
+
+      <details className="mt-8">
+        <summary className="cursor-pointer font-semibold">Developer Setup Notes</summary>
+        <div className="prose max-w-none">
+          <ol className="list-decimal pl-6">
+            <li>Connect this repo to Netlify and set build: <code>npm run build</code>, publish dir: <code>dist</code>.</li>
+            <li>Edit <code>RAW_NOTES</code> to update inventory.</li>
+            <li>Set the AI function path in <code>POLISH_API</code> (already set for Netlify).</li>
+          </ol>
+        </div>
+      </details>
+    </div>
+  );
+}import React from 'react'
+import ReactDOM from 'react-dom/client'
+import './index.css'
+import App from './App.jsx'
+
+ReactDOM.createRoot(document.getElementById('root')).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+)@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body { @apply bg-gray-100; }
+
+import React from 'react'
+import SolVyrCreatorChat from './SolVyrCreatorChat.jsx'
+
+export default function App() {
+  return (
+    <div className="min-h-screen">
+      <SolVyrCreatorChat />
+    </div>
+  )
+}import React from 'react'
+import SolVyrCreatorChat from './SolVyrCreatorChat.jsx'
+
+export default function App() {
+  return (
+    <div className="min-h-screen">
+      <SolVyrCreatorChat />
+    </div>
+  )
+}
+
+
+
+
